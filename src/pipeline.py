@@ -1,10 +1,11 @@
 """Medallion(Bronze→Silver→Gold) 파이프라인: 기간계 정형 + 비정형(약관 PDF·OCR·STT) → AI Ready Data
 
-Bronze : 원천 그대로 적재 + 수집 매니페스트(sha256·크기·원천 시스템·적재 시각), 중복 수신 탐지
+Bronze : 원천 그대로 적재 + 적재 메타데이터(매니페스트: sha256·크기·원천 시스템·적재 시각), 중복 수신 탐지
 Silver : 파싱(PDF 조항 단위), OCR 신뢰도 필터·KEY_VALUE 추출, STT 화자 턴 정규화, PII 마스킹, 청킹(고정 길이 vs 구조 기반)
+         정형 개인정보는 키 기반 해시(HMAC-SHA256)로 가명처리, 처리 목적에 불필요한 이름·주민등록번호는 삭제
 Gold   : 임베딩 → Vector DB(Qdrant), 고객·계약 데이터 마트(DuckDB), 데이터 카탈로그·리니지, 품질 검사 결과
 """
-import glob, hashlib, json, os, re, shutil, sys, time
+import glob, hashlib, hmac, json, os, re, secrets, shutil, sys, time
 from datetime import datetime, timezone
 
 import duckdb
@@ -26,13 +27,50 @@ def lineage(src, transform, dst):
     LINEAGE.append({"from": src, "transform": transform, "to": dst})
 
 
-# ---------------- PII 마스킹 (금융 규제 대응: 임베딩·검색 계층에 개인정보가 넘어가지 않게) ----------------
+# ---------------- 개인정보 처리 기준 ----------------
+# 근거: 개인정보 보호법 제2조제1호의2(가명처리), 제3조(최소 처리), 제24조·제24조의2(고유식별정보·주민등록번호),
+#       제28조의4(가명정보 안전조치·추가정보 분리 보관·처리 기록), 신용정보법 제40조의2,
+#       금융분야 가명·익명처리 안내서(해시는 SHA-2 이상 + 솔트 또는 키, 추가정보는 분리 보관)
+#
+# 1) 텍스트(OCR·STT): 마스킹. 고유식별정보(주민·외국인등록·여권·운전면허번호)와 연락처·계좌·카드·이메일을
+#    임베딩 전에 태그로 바꾼다. 벡터에서 원문을 되살릴 수 있으므로 임베딩 전에 지우는 것이 원칙이다.
+#    이름은 형식이 없어 정규식으로 잡기 어려워 기간계 고객명 사전으로 치환한다(운영에서는 NER 탐지를 함께 쓴다).
 PII_PATTERNS = [
-    ("RRN", re.compile(r"\d{6}-[1-4]\d{6}")),
-    ("RRN_PARTIAL", re.compile(r"\d{6}-[1-4](?!\d)")),
+    ("RRN", re.compile(r"\d{6}-?[1-8]\d{6}")),                     # 주민·외국인등록번호(뒷자리 1~8)
+    ("RRN_PARTIAL", re.compile(r"\d{6}-[1-8](?!\d)")),               # 생년월일+성별 자리만 말한 경우
+    ("DRIVER_LICENSE", re.compile(r"\b\d{2}-\d{2}-\d{6}-\d{2}\b")),  # 운전면허번호
+    ("PASSPORT", re.compile(r"\b[MSRODG]\d{3}[A-Z]?\d{4,5}\b")),       # 여권번호
+    ("CARD", re.compile(r"\b\d{4}-\d{4}-\d{4}-\d{4}\b")),            # 카드번호
     ("PHONE", re.compile(r"01[016789]-?\d{3,4}-?\d{4}")),
     ("ACCOUNT", re.compile(r"\b\d{3,4}-\d{3}-\d{6}\b")),
+    ("EMAIL", re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+")),
 ]
+
+# 2) 정형 컬럼: 키 기반 해시(HMAC-SHA256)로 가명처리. 키 없는 해시는 경우의 수가 적은 값(전화번호 등)을
+#    전수 대입으로 되찾을 수 있어 쓰지 않는다. 키는 추가정보이므로 데이터·리포트와 다른 곳에 두고 git에서 제외한다.
+#    운영에서는 KMS·Secrets Manager 같은 키 관리 서비스에서 받아 PSEUDONYM_KEY 환경변수로 넣는다.
+KEY_DIR = os.environ.get("PSEUDONYM_KEY_DIR", os.path.join(ROOT, "secrets"))
+_KEY = None
+
+
+def pseudonym_key():
+    global _KEY
+    if _KEY is None:
+        if os.environ.get("PSEUDONYM_KEY"):
+            _KEY = (os.environ["PSEUDONYM_KEY"].encode(), "환경변수 PSEUDONYM_KEY")
+        else:
+            path = os.path.join(KEY_DIR, "pseudonym.key")
+            if not os.path.exists(path):
+                os.makedirs(KEY_DIR, exist_ok=True)
+                with open(path, "w") as f:
+                    f.write(secrets.token_hex(32))   # 256비트 무작위 키
+                os.chmod(path, 0o600)
+            _KEY = (open(path).read().strip().encode(), "로컬 키 파일(secrets/, git 제외, 권한 600)")
+    return _KEY
+
+
+def pseudonymize(value):
+    return hmac.new(pseudonym_key()[0], str(value).encode(), hashlib.sha256).hexdigest()
 
 
 def mask_pii(text, names=()):
@@ -186,17 +224,38 @@ def silver():
     os.makedirs(SILVER)
     core = {n: pd.read_csv(os.path.join(BRONZE, "core", f"{n}.csv")) for n in
             ["customers", "policies", "products", "coverages", "policy_coverages", "claims", "agents"]}
-    # 기간계 정형: 개인정보 컬럼 분리(가명 처리) 후 Silver 적재
+    # 기간계 정형: 처리 목적(연결·탐지)에 필요한 식별자만 가명처리, 나머지 개인정보는 삭제
     cust = core["customers"]
     cust_s = cust.drop(columns=["name", "rrn", "phone", "bank_account"]).assign(
-        phone_hash=cust.phone.map(lambda x: hashlib.sha256(x.encode()).hexdigest()[:16]),
-        account_hash=cust.bank_account.map(lambda x: hashlib.sha256(x.encode()).hexdigest()[:16]))
+        phone_hash=cust.phone.map(pseudonymize), account_hash=cust.bank_account.map(pseudonymize))
     cust_s.to_parquet(os.path.join(SILVER, "customers.parquet"), index=False)
-    claims = core["claims"].assign(payee_account_hash=core["claims"].payee_account.map(lambda x: hashlib.sha256(x.encode()).hexdigest()[:16])).drop(columns=["payee_account"])
+    claims = core["claims"].assign(payee_account_hash=core["claims"].payee_account.map(pseudonymize)).drop(columns=["payee_account"])
     claims.to_parquet(os.path.join(SILVER, "claims.parquet"), index=False)
+    raw_pii_cols = {"name", "rrn", "phone", "bank_account", "payee_account"}
+    check("silver", "원본 개인정보 컬럼 없음(이름·주민번호·연락처·계좌)",
+          not (raw_pii_cols & (set(cust_s.columns) | set(claims.columns))), "삭제 또는 가명처리")
+    plain = cust.phone.map(lambda x: hashlib.sha256(x.encode()).hexdigest())
+    check("silver", "가명값이 키 없는 해시와 다름(키 적용)", not (plain == cust_s.phone_hash).any(), "HMAC-SHA256")
+    key_src = pseudonym_key()[1]
+    key_in_data = os.path.abspath(KEY_DIR).startswith(os.path.abspath(os.path.join(ROOT, "data"))) or \
+        os.path.abspath(KEY_DIR).startswith(os.path.abspath(os.path.join(ROOT, "reports")))
+    check("silver", "가명 키(추가정보) 분리 보관", not key_in_data, key_src)
+    # 가명처리 기록(개인정보 보호법 제28조의4제2항, 신용정보법 제40조의2제8항). 키 자체는 남기지 않는다.
+    os.makedirs(os.path.join(ROOT, "reports"), exist_ok=True)
+    json.dump({
+        "processed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "purpose": "심사(계좌·연락처 공유 탐지)·보상·영업 AI용 데이터 연결",
+        "method": "키 기반 해시 HMAC-SHA256(출력 256비트 전체), 키는 추가정보로 분리 보관",
+        "key_storage": key_src,
+        "pseudonymized": [{"table": "customers", "from": "phone", "to": "phone_hash", "rows": len(cust)},
+                          {"table": "customers", "from": "bank_account", "to": "account_hash", "rows": len(cust)},
+                          {"table": "claims", "from": "payee_account", "to": "payee_account_hash", "rows": len(claims)}],
+        "deleted": [{"table": "customers", "columns": ["name", "rrn"], "reason": "처리 목적에 불필요(최소 처리 원칙)"}],
+        "text_masking": [label for label, _ in PII_PATTERNS] + ["NAME(고객명 사전)"],
+    }, open(os.path.join(ROOT, "reports", "pseudonymization_log.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     for n in ["policies", "products", "coverages", "policy_coverages", "agents"]:
         core[n].to_parquet(os.path.join(SILVER, f"{n}.parquet"), index=False)
-    lineage("bronze/core/*.csv", "PII 컬럼 해시 가명처리", "silver/customers|claims.parquet")
+    lineage("bronze/core/*.csv", "개인정보 컬럼 삭제·HMAC-SHA256 가명처리", "silver/customers|claims.parquet")
 
     terms = parse_terms(); terms.to_parquet(os.path.join(SILVER, "terms_articles.parquet"), index=False)
     lineage("bronze/terms/*.pdf", "PDF 파싱·조항 단위 분리", "silver/terms_articles.parquet")
@@ -224,7 +283,6 @@ def silver():
     check("silver", "서류→청구 참조 무결성", bad_fk == 0, f"불일치 {bad_fk}건")
     bad_call_fk = int((~calls.ref_claim_id.dropna().isin(fk)).sum())
     check("silver", "녹취→청구 참조 무결성", bad_call_fk == 0, f"불일치 {bad_call_fk}건")
-    check("silver", "Silver 고객 테이블 원문 PII 컬럼 없음", not {"rrn", "phone", "bank_account", "name"} & set(cust_s.columns), "해시 컬럼만 유지")
     return {"terms_articles": len(terms), "claim_docs": len(docs), "orphan_docs": orphan, "ocr_review": review,
             "pii_masked_docs": int(docs.pii_masked.sum()), "calls": len(calls), "turns": len(turns), "pii_masked_calls": int(calls.pii_masked.sum()),
             "chunks": chunk_stats, "sec": round(time.time() - t0, 2),

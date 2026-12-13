@@ -8,7 +8,7 @@
    "청구서류OCR": 373,
    "콜센터STT": 420
   },
-  "sec": 0.09
+  "sec": 0.11
  },
  "silver": {
   "terms_articles": 21,
@@ -29,7 +29,7 @@
     "mean_len": 95.8
    }
   },
-  "sec": 0.8,
+  "sec": 0.89,
   "ocr_conf_hist": [
    1,
    25,
@@ -52,7 +52,7 @@
   },
   "mart_rows": 300,
   "mart_cols": 19,
-  "sec": 6.68,
+  "sec": 6.07,
   "mart_sample": [
    {
     "customer_id": "CU0121",
@@ -811,6 +811,24 @@
   },
   {
    "layer": "silver",
+   "check": "원본 개인정보 컬럼 없음(이름·주민번호·연락처·계좌)",
+   "passed": true,
+   "detail": "삭제 또는 가명처리"
+  },
+  {
+   "layer": "silver",
+   "check": "가명값이 키 없는 해시와 다름(키 적용)",
+   "passed": true,
+   "detail": "HMAC-SHA256"
+  },
+  {
+   "layer": "silver",
+   "check": "가명 키(추가정보) 분리 보관",
+   "passed": true,
+   "detail": "로컬 키 파일(secrets/, git 제외, 권한 600)"
+  },
+  {
+   "layer": "silver",
    "check": "청크 PII 잔존 0건(fixed)",
    "passed": true,
    "detail": "0건"
@@ -850,12 +868,6 @@
    "check": "녹취→청구 참조 무결성",
    "passed": true,
    "detail": "불일치 0건"
-  },
-  {
-   "layer": "silver",
-   "check": "Silver 고객 테이블 원문 PII 컬럼 없음",
-   "passed": true,
-   "detail": "해시 컬럼만 유지"
   },
   {
    "layer": "gold",
@@ -902,7 +914,7 @@
   },
   {
    "from": "bronze/core/*.csv",
-   "transform": "PII 컬럼 해시 가명처리",
+   "transform": "개인정보 컬럼 삭제·HMAC-SHA256 가명처리",
    "to": "silver/customers|claims.parquet"
   },
   {

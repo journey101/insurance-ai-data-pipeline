@@ -22,8 +22,8 @@ GRAPH_SCHEMA = {
         {"label": "Agent", "key": "agent_id", "props": "channel, region", "source": "기간계 판매채널", "use": "영업 AI: 설계사별 기회 고객"},
         {"label": "Claim", "key": "claim_id", "props": "accident_date, report_lag_days, amount, status", "source": "기간계 사고·보상", "use": "심사·보상 AI 대상"},
         {"label": "Hospital", "key": "name", "props": "-", "source": "청구 데이터", "use": "의료기관 집중도(사기 의심)"},
-        {"label": "Account", "key": "account_hash", "props": "-", "source": "고객·지급계좌(해시)", "use": "계좌 공유 네트워크 탐지"},
-        {"label": "Phone", "key": "phone_hash", "props": "-", "source": "고객 연락처(해시)", "use": "연락처 공유 네트워크 탐지"},
+        {"label": "Account", "key": "account_hash", "props": "-", "source": "고객·지급계좌(HMAC 가명값)", "use": "계좌 공유 네트워크 탐지"},
+        {"label": "Phone", "key": "phone_hash", "props": "-", "source": "고객 연락처(HMAC 가명값)", "use": "연락처 공유 네트워크 탐지"},
         {"label": "Consultation", "key": "call_id", "props": "call_date, intent, duration_sec", "source": "콜센터 녹취 STT", "use": "고객 의도(불만·해지·추가가입) 신호"},
         {"label": "Document", "key": "doc_id", "props": "doc_type, ocr_conf, needs_review", "source": "청구서류 OCR", "use": "서류 완비·검수 필요 여부"},
     ],
@@ -99,7 +99,7 @@ ORDER BY shared_identifiers DESC, claims DESC"""},
 MATCH (c1:Customer)-[:USES_ACCOUNT]->(a:Account)<-[:USES_ACCOUNT]-(c2:Customer)
 WHERE c1.customer_id <> c2.customer_id
 MATCH (c1)-[:FILED]->(k:Claim)-[:TREATED_AT]->(h:Hospital)
-RETURN a.account_hash AS account, h.name AS hospital, COUNT(DISTINCT k) AS claims, COLLECT(DISTINCT c1.customer_id) AS customers
+RETURN SUBSTRING(a.account_hash, 1, 8) AS account, h.name AS hospital, COUNT(DISTINCT k) AS claims, COLLECT(DISTINCT c1.customer_id) AS customers
 ORDER BY claims DESC LIMIT 10"""},
     "보상_청구단위_통합조회": {
         "purpose": "보상 담당자·보상 AI가 청구 1건을 판단할 때 필요한 계약·담보·약관·서류·상담을 한 번에 조회(GraphRAG 컨텍스트)",

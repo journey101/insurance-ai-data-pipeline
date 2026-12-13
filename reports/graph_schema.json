@@ -60,14 +60,14 @@
    "label": "Account",
    "key": "account_hash",
    "props": "-",
-   "source": "고객·지급계좌(해시)",
+   "source": "고객·지급계좌(HMAC 가명값)",
    "use": "계좌 공유 네트워크 탐지"
   },
   {
    "label": "Phone",
    "key": "phone_hash",
    "props": "-",
-   "source": "고객 연락처(해시)",
+   "source": "고객 연락처(HMAC 가명값)",
    "use": "연락처 공유 네트워크 탐지"
   },
   {
