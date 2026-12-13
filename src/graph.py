@@ -101,7 +101,7 @@ WHERE c1.customer_id <> c2.customer_id
 MATCH (c1)-[:FILED]->(k:Claim)-[:TREATED_AT]->(h:Hospital)
 RETURN a.account_hash AS account, h.name AS hospital, COUNT(DISTINCT k) AS claims, COLLECT(DISTINCT c1.customer_id) AS customers
 ORDER BY claims DESC LIMIT 10"""},
-    "보상_청구360_컨텍스트": {
+    "보상_청구단위_통합조회": {
         "purpose": "보상 담당자·보상 AI가 청구 1건을 판단할 때 필요한 계약·담보·약관·서류·상담을 한 번에 조회(GraphRAG 컨텍스트)",
         "cypher": """
 MATCH (cu:Customer)-[:FILED]->(k:Claim {claim_id: $claim_id})-[:UNDER_POLICY]->(p:Policy)-[:OF_PRODUCT]->(pr:Product)
@@ -260,7 +260,7 @@ def main():
               "note": "청구가 있는 고객 쌍만 반환하므로 청구 이력 없는 링 구성원은 제외될 수 있음"}
     del found_pairs
     # 보상 GraphRAG 컨텍스트 문장 생성
-    r = results["보상_청구360_컨텍스트"]["result"]
+    r = results["보상_청구단위_통합조회"]["result"]
     ctx = None
     if r:
         x = r[0]

@@ -388,7 +388,7 @@
     }
    ]
   },
-  "보상_청구360_컨텍스트": {
+  "보상_청구단위_통합조회": {
    "purpose": "보상 담당자·보상 AI가 청구 1건을 판단할 때 필요한 계약·담보·약관·서류·상담을 한 번에 조회(GraphRAG 컨텍스트)",
    "cypher": "MATCH (cu:Customer)-[:FILED]->(k:Claim {claim_id: $claim_id})-[:UNDER_POLICY]->(p:Policy)-[:OF_PRODUCT]->(pr:Product)\nMATCH (k)-[:CLAIMS_COVERAGE]->(cv:Coverage)\nOPTIONAL MATCH (p)-[hc:HAS_COVERAGE]->(cv)\nOPTIONAL MATCH (cv)-[:DEFINED_IN]->(t:TermsArticle)\nOPTIONAL MATCH (d:Document)-[:EVIDENCES]->(k)\nOPTIONAL MATCH (cs:Consultation)-[:ABOUT_CLAIM]->(k)\nRETURN cu.customer_id AS customer, k.claim_id AS claim, k.status AS claim_status, k.amount AS amount, k.report_lag_days AS report_lag,\n       p.policy_id AS policy, p.status AS policy_status, pr.name AS product, cv.name AS coverage, hc.sum_insured AS sum_insured,\n       t.title AS terms_article, COLLECT(DISTINCT d.doc_type) AS documents, COLLECT(DISTINCT cs.intent) AS consult_intents",
    "params": {
