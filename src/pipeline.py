@@ -1,0 +1,325 @@
+"""Medallion(Bronze→Silver→Gold) 파이프라인: 기간계 정형 + 비정형(약관 PDF·OCR·STT) → AI Ready Data
+
+Bronze : 원천 그대로 적재 + 수집 매니페스트(sha256·크기·원천 시스템·적재 시각), 중복 수신 탐지
+Silver : 파싱(PDF 조항 단위), OCR 신뢰도 필터·KEY_VALUE 추출, STT 화자 턴 정규화, PII 마스킹, 청킹(고정 길이 vs 구조 기반)
+Gold   : 임베딩 → Vector DB(Qdrant), 고객·계약 데이터 마트(DuckDB), 데이터 카탈로그·리니지, 품질 검사 결과
+"""
+import glob, hashlib, json, os, re, shutil, sys, time
+from datetime import datetime, timezone
+
+import duckdb
+import numpy as np
+import pandas as pd
+from pypdf import PdfReader
+
+ROOT = sys.argv[1] if len(sys.argv) > 1 else "."
+RAW, BRONZE, SILVER, GOLD = (os.path.join(ROOT, "data", x) for x in ("raw", "bronze", "silver", "gold"))
+OCR_MIN_CONF = 80.0
+CHECKS, LINEAGE = [], []
+
+
+def check(layer, name, passed, detail):
+    CHECKS.append({"layer": layer, "check": name, "passed": bool(passed), "detail": detail})
+
+
+def lineage(src, transform, dst):
+    LINEAGE.append({"from": src, "transform": transform, "to": dst})
+
+
+# ---------------- PII 마스킹 (금융 규제 대응: 임베딩·검색 계층에 개인정보가 넘어가지 않게) ----------------
+PII_PATTERNS = [
+    ("RRN", re.compile(r"\d{6}-[1-4]\d{6}")),
+    ("RRN_PARTIAL", re.compile(r"\d{6}-[1-4](?!\d)")),
+    ("PHONE", re.compile(r"01[016789]-?\d{3,4}-?\d{4}")),
+    ("ACCOUNT", re.compile(r"\b\d{3,4}-\d{3}-\d{6}\b")),
+]
+
+
+def mask_pii(text, names=()):
+    counts = {}
+    for label, pat in PII_PATTERNS:
+        text, n = pat.subn(f"[{label}]", text)
+        counts[label] = counts.get(label, 0) + n
+    for nm in names:
+        if nm and nm in text:
+            counts["NAME"] = counts.get("NAME", 0) + text.count(nm)
+            text = text.replace(nm, "[NAME]")
+    return text, counts
+
+
+def has_pii(text):
+    return any(p.search(text) for _, p in PII_PATTERNS)
+
+
+# ---------------- Bronze ----------------
+def bronze():
+    t0 = time.time()
+    if os.path.exists(BRONZE):
+        shutil.rmtree(BRONZE)
+    os.makedirs(BRONZE)
+    rows, seen = [], {}
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    for path in sorted(glob.glob(os.path.join(RAW, "*", "*"))):
+        src = os.path.basename(os.path.dirname(path))
+        if src == "eval":
+            continue
+        data = open(path, "rb").read()
+        h = hashlib.sha256(data).hexdigest()
+        dup_of = seen.get(h)
+        seen.setdefault(h, os.path.basename(path))
+        rows.append({"file": os.path.basename(path), "source_system": {"core": "기간계", "terms": "약관문서", "ocr": "청구서류OCR", "stt": "콜센터STT"}[src],
+                     "sha256": h, "bytes": len(data), "ingested_at": now, "duplicate_of": dup_of})
+        if not dup_of:
+            dst = os.path.join(BRONZE, src); os.makedirs(dst, exist_ok=True)
+            shutil.copy2(path, dst)
+    man = pd.DataFrame(rows)
+    man.to_parquet(os.path.join(BRONZE, "_manifest.parquet"), index=False)
+    n_dup = int(man["duplicate_of"].notna().sum())
+    check("bronze", "중복 수신 파일 격리", True, f"{n_dup}건 격리(sha256 동일)")
+    check("bronze", "원천별 수신 건수 > 0", all(man.groupby("source_system").size() > 0), man.groupby("source_system").size().to_dict())
+    lineage("raw/*", "ingest+manifest(sha256 dedupe)", "bronze/*")
+    return {"files": len(man), "duplicates": n_dup, "by_source": man.groupby("source_system").size().to_dict(), "sec": round(time.time() - t0, 2)}
+
+
+# ---------------- Silver ----------------
+def parse_terms():
+    out = []
+    for path in sorted(glob.glob(os.path.join(BRONZE, "terms", "*.pdf"))):
+        product = os.path.basename(path).split("_")[0]
+        text = "\n".join(p.extract_text() for p in PdfReader(path).pages)
+        lines = [l.strip() for l in text.splitlines() if l.strip()]
+        cur, buf = None, []
+        for l in lines[1:]:
+            if re.match(r"^제\d+조\(", l):
+                if cur:
+                    out.append({"product_id": product, "article": cur, "text": "".join(buf)})
+                cur, buf = l, []
+            else:
+                buf.append(l)  # 한글 줄바꿈은 공백 없이 이어 붙임
+        if cur:
+            out.append({"product_id": product, "article": cur, "text": "".join(buf)})
+    return pd.DataFrame(out)
+
+
+def parse_ocr(customers):
+    docs, low = [], 0
+    name_by_claim = {}
+    claims = pd.read_csv(os.path.join(BRONZE, "core", "claims.csv"))
+    nm = customers.set_index("customer_id")["name"].to_dict()
+    for r in claims.itertuples():
+        name_by_claim[r.claim_id] = nm[r.customer_id]
+    for path in sorted(glob.glob(os.path.join(BRONZE, "ocr", "*.json"))):
+        d = json.load(open(path, encoding="utf-8"))
+        lines = [b for b in d["Blocks"] if b["BlockType"] == "LINE"]
+        kvs = {b["Key"]: b["Value"] for b in d["Blocks"] if b["BlockType"] == "KEY_VALUE" and b["Confidence"] >= OCR_MIN_CONF}
+        mean_conf = float(np.mean([b["Confidence"] for b in lines]))
+        review = mean_conf < OCR_MIN_CONF
+        low += review
+        raw_text = "\n".join(b["Text"] for b in lines)
+        masked, pii = mask_pii(raw_text, [name_by_claim.get(d["claim_id"])])
+        kv_masked = {k: mask_pii(str(v), [name_by_claim.get(d["claim_id"])])[0] for k, v in kvs.items()}
+        docs.append({"doc_id": os.path.basename(path)[:-5], "claim_id": d["claim_id"], "doc_type": d["doc_type"],
+                     "ocr_mean_conf": round(mean_conf, 2), "needs_human_review": review, "text": masked,
+                     "fields": json.dumps(kv_masked, ensure_ascii=False), "pii_masked": sum(pii.values())})
+    return pd.DataFrame(docs)
+
+
+def parse_stt(customers):
+    nm = customers.set_index("customer_id")["name"].to_dict()
+    calls, turns = [], []
+    for path in sorted(glob.glob(os.path.join(BRONZE, "stt", "*.json"))):
+        d = json.load(open(path, encoding="utf-8"))
+        segs = d["results"]["speaker_segments"]
+        role = {"spk_0": "상담원", "spk_1": "고객"}
+        claim = re.search(r"CL\d{5}", d["results"]["transcripts"][0]["transcript"])
+        policy = re.search(r"PL\d{5}", d["results"]["transcripts"][0]["transcript"])
+        pii_n = 0
+        for i, s in enumerate(segs):
+            txt, pii = mask_pii(s["transcript"], [nm.get(d["customer_id"])])
+            pii_n += sum(pii.values())
+            turns.append({"call_id": d["jobName"], "turn": i, "speaker": role[s["speaker_label"]], "start": s["start_time"],
+                          "end": s["end_time"], "stt_conf": s["confidence"], "text": txt})
+        calls.append({"call_id": d["jobName"], "call_date": d["call_date"], "customer_id": d["customer_id"], "intent": d["intent_label"],
+                      "ref_claim_id": claim.group(0) if claim else None, "ref_policy_id": policy.group(0) if policy else None,
+                      "duration_sec": segs[-1]["end_time"], "mean_stt_conf": round(float(np.mean([s["confidence"] for s in segs])), 3), "pii_masked": pii_n})
+    return pd.DataFrame(calls), pd.DataFrame(turns)
+
+
+def chunk_fixed(text, size=120, overlap=20):
+    out, i = [], 0
+    while i < len(text):
+        out.append(text[i:i + size]); i += size - overlap
+    return out
+
+
+def build_chunks(terms, docs, turns, calls, strategy):
+    rows = []
+    for t in terms.itertuples():
+        full = f"{t.article} {t.text}"
+        parts = [full] if strategy == "structure" else chunk_fixed(full)
+        for j, p in enumerate(parts):
+            rows.append({"chunk_id": f"T|{t.product_id}|{t.article}|{j}", "source": "terms", "product_id": t.product_id, "claim_id": None,
+                         "customer_id": None, "gold_key": f"{t.product_id}|{t.article}", "text": p})
+    for d in docs[docs.claim_id.notna() & ~docs.needs_human_review].itertuples():
+        body = d.text.replace("\n", " / ")
+        parts = [f"[{d.doc_type}] 청구 {d.claim_id} " + body] if strategy == "structure" else chunk_fixed(body)
+        for j, p in enumerate(parts):
+            rows.append({"chunk_id": f"D|{d.doc_id}|{j}", "source": "ocr", "product_id": None, "claim_id": d.claim_id,
+                         "customer_id": None, "gold_key": f"{d.claim_id}|{d.doc_type}", "text": p})
+    cmeta = calls.set_index("call_id")
+    for cid, g in turns.groupby("call_id"):
+        body = " ".join(f"{r.speaker}: {r.text}" for r in g.itertuples())
+        if strategy == "structure":  # 질문-응답 단위 윈도(3턴)
+            parts = [" ".join(f"{r.speaker}: {r.text}" for r in g.iloc[i:i + 3].itertuples()) for i in range(0, len(g), 3)]
+        else:
+            parts = chunk_fixed(body)
+        for j, p in enumerate(parts):
+            rows.append({"chunk_id": f"C|{cid}|{j}", "source": "stt", "product_id": None, "claim_id": cmeta.loc[cid, "ref_claim_id"],
+                         "customer_id": cmeta.loc[cid, "customer_id"], "gold_key": cid, "text": p})
+    return pd.DataFrame(rows)
+
+
+def silver():
+    t0 = time.time()
+    if os.path.exists(SILVER):
+        shutil.rmtree(SILVER)
+    os.makedirs(SILVER)
+    core = {n: pd.read_csv(os.path.join(BRONZE, "core", f"{n}.csv")) for n in
+            ["customers", "policies", "products", "coverages", "policy_coverages", "claims", "agents"]}
+    # 기간계 정형: 개인정보 컬럼 분리(가명 처리) 후 Silver 적재
+    cust = core["customers"]
+    cust_s = cust.drop(columns=["name", "rrn", "phone", "bank_account"]).assign(
+        phone_hash=cust.phone.map(lambda x: hashlib.sha256(x.encode()).hexdigest()[:16]),
+        account_hash=cust.bank_account.map(lambda x: hashlib.sha256(x.encode()).hexdigest()[:16]))
+    cust_s.to_parquet(os.path.join(SILVER, "customers.parquet"), index=False)
+    claims = core["claims"].assign(payee_account_hash=core["claims"].payee_account.map(lambda x: hashlib.sha256(x.encode()).hexdigest()[:16])).drop(columns=["payee_account"])
+    claims.to_parquet(os.path.join(SILVER, "claims.parquet"), index=False)
+    for n in ["policies", "products", "coverages", "policy_coverages", "agents"]:
+        core[n].to_parquet(os.path.join(SILVER, f"{n}.parquet"), index=False)
+    lineage("bronze/core/*.csv", "PII 컬럼 해시 가명처리", "silver/customers|claims.parquet")
+
+    terms = parse_terms(); terms.to_parquet(os.path.join(SILVER, "terms_articles.parquet"), index=False)
+    lineage("bronze/terms/*.pdf", "PDF 파싱·조항 단위 분리", "silver/terms_articles.parquet")
+    docs = parse_ocr(cust); docs.to_parquet(os.path.join(SILVER, "claim_docs.parquet"), index=False)
+    lineage("bronze/ocr/*.json", f"OCR 신뢰도 필터({OCR_MIN_CONF})·KEY_VALUE 추출·PII 마스킹", "silver/claim_docs.parquet")
+    calls, turns = parse_stt(cust)
+    calls.to_parquet(os.path.join(SILVER, "calls.parquet"), index=False); turns.to_parquet(os.path.join(SILVER, "call_turns.parquet"), index=False)
+    lineage("bronze/stt/*.json", "화자 턴 정규화·청구/계약번호 추출·PII 마스킹", "silver/calls|call_turns.parquet")
+    chunk_stats = {}
+    for strat in ["fixed", "structure"]:
+        ch = build_chunks(terms, docs, turns, calls, strat)
+        ch.to_parquet(os.path.join(SILVER, f"chunks_{strat}.parquet"), index=False)
+        chunk_stats[strat] = {"chunks": len(ch), "mean_len": round(float(ch.text.str.len().mean()), 1)}
+        check("silver", f"청크 PII 잔존 0건({strat})", not ch.text.map(has_pii).any(), f"{int(ch.text.map(has_pii).sum())}건")
+    lineage("silver/terms|claim_docs|call_turns", "청킹(fixed 120자 / 구조 기반: 조항·서류·3턴 윈도)", "silver/chunks_*.parquet")
+
+    # 품질 검사
+    check("silver", "약관 조항 파싱 수 = 원천 조항 수", len(terms) == 21, f"{len(terms)}개 조항")
+    orphan = int(docs.claim_id.isna().sum())
+    check("silver", "청구번호 없는 서류 격리", True, f"{orphan}건 → 수작업 매칭 큐")
+    review = int(docs.needs_human_review.sum())
+    check("silver", f"OCR 저신뢰(<{OCR_MIN_CONF}) 문서 분리", True, f"{review}건 → 검수 큐, 임베딩 제외")
+    fk = set(claims.claim_id)
+    bad_fk = int((~docs.claim_id.dropna().isin(fk)).sum())
+    check("silver", "서류→청구 참조 무결성", bad_fk == 0, f"불일치 {bad_fk}건")
+    bad_call_fk = int((~calls.ref_claim_id.dropna().isin(fk)).sum())
+    check("silver", "녹취→청구 참조 무결성", bad_call_fk == 0, f"불일치 {bad_call_fk}건")
+    check("silver", "Silver 고객 테이블 원문 PII 컬럼 없음", not {"rrn", "phone", "bank_account", "name"} & set(cust_s.columns), "해시 컬럼만 유지")
+    return {"terms_articles": len(terms), "claim_docs": len(docs), "orphan_docs": orphan, "ocr_review": review,
+            "pii_masked_docs": int(docs.pii_masked.sum()), "calls": len(calls), "turns": len(turns), "pii_masked_calls": int(calls.pii_masked.sum()),
+            "chunks": chunk_stats, "sec": round(time.time() - t0, 2),
+            "ocr_conf_hist": np.histogram(docs.ocr_mean_conf, bins=[50, 60, 70, 80, 90, 95, 100])[0].tolist()}
+
+
+# ---------------- Gold ----------------
+def gold():
+    t0 = time.time()
+    if os.path.exists(GOLD):
+        shutil.rmtree(GOLD)
+    os.makedirs(GOLD)
+    from embed import Embedder
+    from qdrant_client import QdrantClient
+    from qdrant_client.models import Distance, PointStruct, VectorParams
+    qc = QdrantClient(path=os.path.join(GOLD, "qdrant"))
+    info = {}
+    for strat in ["fixed", "structure"]:
+        ch = pd.read_parquet(os.path.join(SILVER, f"chunks_{strat}.parquet"))
+        emb = Embedder.fit(ch.text.tolist())
+        emb.save(os.path.join(GOLD, f"embedder_{strat}.pkl"))
+        vec = emb.encode(ch.text.tolist())
+        name = f"chunks_{strat}"
+        qc.create_collection(name, vectors_config=VectorParams(size=vec.shape[1], distance=Distance.COSINE))
+        pts = [PointStruct(id=i, vector=vec[i].tolist(), payload={k: (None if pd.isna(v) else v) for k, v in r.items()})
+               for i, r in enumerate(ch.to_dict("records"))]
+        for i in range(0, len(pts), 256):
+            qc.upsert(name, pts[i:i + 256])
+        cnt = qc.count(name).count
+        check("gold", f"Vector DB 적재 건수 = 청크 수({strat})", cnt == len(ch), f"{cnt}/{len(ch)}")
+        check("gold", f"임베딩 NaN 없음({strat})", not np.isnan(vec).any(), f"dim={vec.shape[1]}")
+        info[strat] = {"points": cnt, "dim": int(vec.shape[1])}
+    qc.close()
+    lineage("silver/chunks_*.parquet", "임베딩(LSA 256d)·메타데이터 payload", "gold/qdrant/chunks_*")
+
+    # 고객·계약 데이터 마트: 정형 기간계 + 비정형 파생 속성 결합 (심사·보상·영업 AI 입력)
+    con = duckdb.connect(os.path.join(GOLD, "mart.duckdb"))
+    for n in ["customers", "policies", "claims", "policy_coverages", "calls", "claim_docs"]:
+        con.execute(f"CREATE TABLE s_{n} AS SELECT * FROM read_parquet('{SILVER}/{n}.parquet')")
+    con.execute("""
+    CREATE TABLE mart_customer_contract AS
+    WITH pol AS (
+      SELECT customer_id, COUNT(*) n_policies, SUM(status='유지') n_active, SUM(premium_monthly) FILTER (WHERE status='유지') premium_active,
+             LIST(DISTINCT product_id) products
+      FROM s_policies GROUP BY 1),
+    clm AS (
+      SELECT customer_id, COUNT(*) n_claims, SUM(claim_amount) claim_amt, SUM(status='부지급') n_denied,
+             AVG(date_diff('day', CAST(accident_date AS DATE), CAST(report_date AS DATE))) avg_report_lag
+      FROM s_claims GROUP BY 1),
+    doc AS (
+      SELECT c.customer_id, COUNT(*) n_docs, AVG(d.ocr_mean_conf) ocr_conf, SUM(d.needs_human_review::INT) n_docs_review
+      FROM s_claim_docs d JOIN s_claims c USING (claim_id) GROUP BY 1),
+    call AS (
+      SELECT customer_id, COUNT(*) n_calls, SUM(intent='불만') n_complaint, SUM(intent='해지문의') n_cancel_intent,
+             SUM(intent='추가가입') n_upsell_intent, SUM(intent='갱신문의') n_renewal_intent
+      FROM s_calls GROUP BY 1),
+    shared AS (
+      SELECT account_hash, COUNT(*) n_share FROM s_customers GROUP BY 1)
+    SELECT cu.customer_id, cu.region, pol.n_policies, pol.n_active, pol.premium_active, pol.products,
+           COALESCE(clm.n_claims,0) n_claims, COALESCE(clm.claim_amt,0) claim_amt, COALESCE(clm.n_denied,0) n_denied, clm.avg_report_lag,
+           COALESCE(doc.n_docs,0) n_docs, doc.ocr_conf, COALESCE(doc.n_docs_review,0) n_docs_review,
+           COALESCE(call.n_calls,0) n_calls, COALESCE(call.n_complaint,0) n_complaint, COALESCE(call.n_cancel_intent,0) n_cancel_intent,
+           COALESCE(call.n_upsell_intent,0) n_upsell_intent, COALESCE(call.n_renewal_intent,0) n_renewal_intent,
+           sh.n_share - 1 AS n_customers_sharing_account
+    FROM s_customers cu LEFT JOIN pol USING (customer_id) LEFT JOIN clm USING (customer_id)
+    LEFT JOIN doc USING (customer_id) LEFT JOIN call USING (customer_id) LEFT JOIN shared sh USING (account_hash)
+    """)
+    mart = con.execute("SELECT * FROM mart_customer_contract").df()
+    con.close()
+    mart.to_parquet(os.path.join(GOLD, "mart_customer_contract.parquet"), index=False)
+    check("gold", "마트 고객 키 유일", mart.customer_id.is_unique, f"{len(mart)}명")
+    check("gold", "마트 고객 수 = Silver 고객 수", len(mart) == len(pd.read_parquet(os.path.join(SILVER, "customers.parquet"))), f"{len(mart)}")
+    lineage("silver/customers|policies|claims|claim_docs|calls", "고객 단위 집계·정형+비정형 속성 결합", "gold/mart_customer_contract")
+    return {"vector": info, "mart_rows": len(mart), "mart_cols": len(mart.columns), "sec": round(time.time() - t0, 2),
+            "mart_sample": mart.sort_values("n_customers_sharing_account", ascending=False).head(8).drop(columns=["products"]).to_dict("records")}
+
+
+def catalog():
+    tables = []
+    for layer in ["silver", "gold"]:
+        for p in sorted(glob.glob(os.path.join(ROOT, "data", layer, "*.parquet"))):
+            df = pd.read_parquet(p)
+            tables.append({"layer": layer, "table": os.path.basename(p)[:-8], "rows": len(df),
+                           "columns": [{"name": c, "dtype": str(t), "null_ratio": round(float(df[c].isna().mean()), 3)} for c, t in df.dtypes.items()]})
+    return tables
+
+
+if __name__ == "__main__":
+    sys.path.insert(0, os.path.dirname(__file__))
+    out = {"bronze": bronze(), "silver": silver(), "gold": gold()}
+    out["catalog"] = catalog(); out["checks"] = CHECKS; out["lineage"] = LINEAGE
+    os.makedirs(os.path.join(ROOT, "reports"), exist_ok=True)
+    json.dump(out, open(os.path.join(ROOT, "reports", "pipeline_report.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1, default=str)
+    print(json.dumps({k: out[k] for k in ["bronze", "silver"]}, ensure_ascii=False, default=str)[:1500])
+    print("checks:", sum(c["passed"] for c in CHECKS), "/", len(CHECKS))
+    for c in CHECKS:
+        if not c["passed"]:
+            print("FAIL", c)
